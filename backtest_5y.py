@@ -1,6 +1,5 @@
 import math
 from datetime import datetime, timedelta
-import numpy as np
 import pandas as pd
 import yfinance as yf
 
@@ -9,14 +8,14 @@ import config
 # --- Backtest Settings ---
 INITIAL_CAPITAL_USD = 10000.0
 TEST_YEARS = 5
-SLIPPAGE_BPS_PER_SIDE = 5.0   # 0.05% per buy/sell to model spreads & FX/broker drag
-CSV_EQUITY = "backtest_equity.csv"
-CSV_TRADES = "backtest_trades.csv"
+SLIPPAGE_BPS_PER_SIDE = 5.0   # 0.05% per buy/sell to model spreads & fees
+CSV_EQUITY = "backtest_sector_equity.csv"
+CSV_TRADES = "backtest_sector_trades.csv"
 
 
 def download_prices(tickers, start_date: str, end_date: str) -> pd.DataFrame:
     all_tickers = sorted(set(tickers + [config.BENCHMARK_SYMBOL]))
-    print(f"[DATA] Downloading {len(all_tickers)} tickers from {start_date} to {end_date}...")
+    print(f"[DATA] Downloading {len(all_tickers)} ETFs from {start_date} to {end_date}...")
     raw = yf.download(
         all_tickers,
         start=start_date,
@@ -60,7 +59,7 @@ def compute_metrics(equity: pd.Series, rf_annual: float = 0.04) -> dict:
 def run_backtest():
     end_dt = datetime.utcnow().date()
     start_test_dt = end_dt - timedelta(days=int(TEST_YEARS * 365.25))
-    # Add ~13 months warm-up so 200DMA and 126-day momentum are ready on Day 1
+    # ~13 months warm-up so 200DMA and 126-day momentum are ready on Day 1
     download_start_dt = start_test_dt - timedelta(days=400)
 
     prices = download_prices(
@@ -75,8 +74,8 @@ def run_backtest():
     # Precompute indicators
     spy_close = prices[config.BENCHMARK_SYMBOL]
     spy_dma = spy_close.rolling(config.BENCHMARK_DMA).mean()
-    stock_dma = prices.rolling(config.STOCK_DMA).mean()
-    stock_mom = prices.pct_change(config.LOOKBACK_MOMENTUM_DAYS)
+    etf_dma = prices.rolling(config.STOCK_DMA).mean()
+    etf_mom = prices.pct_change(config.LOOKBACK_MOMENTUM_DAYS)
 
     # Filter to exact 5-year simulation window
     sim_dates = prices.index[prices.index >= pd.Timestamp(start_test_dt)]
@@ -96,7 +95,7 @@ def run_backtest():
     equity_rows = []
 
     for dt in sim_dates:
-        # 1. Mark-to-market & update peaks
+        # 1. Mark-to-market & update peak closes
         port_value = cash
         for sym, pos in positions.items():
             px = prices.at[dt, sym]
@@ -106,20 +105,19 @@ def run_backtest():
                     pos["peak_close"] = px
                 port_value += pos["qty"] * px
 
-        # 2. Rebalance on weekly close
+        # 2. Weekly rebalance
         if dt in rebalance_dates:
             spy_px = spy_close.at[dt]
             spy_avg = spy_dma.at[dt]
             regime_bullish = bool(pd.notna(spy_px) and pd.notna(spy_avg) and spy_px > spy_avg)
 
-            # Build cross-sectional momentum rank for available universe stocks
             snapshot = []
             for sym in config.UNIVERSE:
                 if sym not in prices.columns:
                     continue
                 px = prices.at[dt, sym]
-                dma = stock_dma.at[dt, sym]
-                mom = stock_mom.at[dt, sym]
+                dma = etf_dma.at[dt, sym]
+                mom = etf_mom.at[dt, sym]
                 if pd.notna(px) and pd.notna(dma) and pd.notna(mom):
                     snapshot.append({
                         "symbol": sym,
@@ -134,7 +132,7 @@ def run_backtest():
                 sig_df = sig_df.sort_values("momentum", ascending=False).reset_index(drop=True)
                 sig_map = sig_df.set_index("symbol").to_dict("index")
 
-                # Exits
+                # Exits (Trailing stop OR slipped below rank threshold & 100DMA)
                 to_exit = []
                 for sym, pos in positions.items():
                     info = sig_map.get(sym)
@@ -164,14 +162,14 @@ def run_backtest():
                         "reason": reason,
                     })
 
-                # Recompute portfolio value before sizing new buys
+                # Recompute equity for equal-weight slot sizing (Top 3)
                 invested = sum(
                     pos["qty"] * float(prices.at[dt, sym])
                     for sym, pos in positions.items()
                     if pd.notna(prices.at[dt, sym])
                 )
                 total_equity = cash + invested
-                target_slot_usd = total_equity / config.TOP_N_HOLDINGS
+                target_slot_usd = min(total_equity / config.TOP_N_HOLDINGS, config.MAX_POSITION_USD)
 
                 # Entries (only if SPY > 200DMA)
                 open_slots = config.TOP_N_HOLDINGS - len(positions)
@@ -195,7 +193,7 @@ def run_backtest():
                             "peak_close": row["close"],
                         }
 
-            # Refresh end-of-day portfolio value after trades
+            # Refresh end-of-day portfolio value
             port_value = cash + sum(
                 pos["qty"] * float(prices.at[dt, sym])
                 for sym, pos in positions.items()
@@ -207,6 +205,7 @@ def run_backtest():
             "algo_equity": port_value,
             "spy_close": float(spy_close.at[dt]),
             "n_positions": len(positions),
+            "holdings": ",".join(sorted(positions.keys())),
         })
 
     eq_df = pd.DataFrame(equity_rows).set_index("date")
@@ -215,17 +214,17 @@ def run_backtest():
     algo_m = compute_metrics(eq_df["algo_equity"])
     spy_m = compute_metrics(eq_df["spy_equity"])
 
-    # Save CSV outputs
+    # Save CSVs
     eq_df.to_csv(CSV_EQUITY)
     trades_df = pd.DataFrame(trades)
     trades_df.to_csv(CSV_TRADES, index=False)
 
     # Print Report
-    print("\n" + "=" * 62)
-    print(f"5-YEAR BACKTEST SUMMARY ({eq_df.index[0].date()} -> {eq_df.index[-1].date()})")
-    print("=" * 62)
-    print(f"{'Metric':<24} {'US Momentum Algo':>18} {'SPY Buy & Hold':>18}")
-    print("-" * 62)
+    print("\n" + "=" * 64)
+    print(f"5-YEAR SECTOR ETF BACKTEST ({eq_df.index[0].date()} -> {eq_df.index[-1].date()})")
+    print("=" * 64)
+    print(f"{'Metric':<24} {'Top-3 Sector ETFs':>18} {'SPY Buy & Hold':>18}")
+    print("-" * 64)
     print(f"{'Final Value ($)':<24} ${algo_m['final_value']:>17,.2f} ${spy_m['final_value']:>17,.2f}")
     print(f"{'Total Return':<24} {algo_m['total_return']*100:>17.2f}% {spy_m['total_return']*100:>17.2f}%")
     print(f"{'CAGR':<24} {algo_m['cagr']*100:>17.2f}% {spy_m['cagr']*100:>17.2f}%")
@@ -238,18 +237,17 @@ def run_backtest():
         wins = (trades_df["pnl_pct"] > 0).mean() * 100
         avg_win = trades_df.loc[trades_df["pnl_pct"] > 0, "pnl_pct"].mean()
         avg_loss = trades_df.loc[trades_df["pnl_pct"] <= 0, "pnl_pct"].mean()
-        print("-" * 62)
+        print("-" * 64)
         print(f"Closed Trades: {len(trades_df)} | Win Rate: {wins:.1f}% | Avg Win: {avg_win:.1f}% | Avg Loss: {avg_loss:.1f}%")
 
     # Calendar Year Returns
     print("\n--- Calendar Year Returns ---")
     yr_algo = eq_df["algo_equity"].resample("YE").last().pct_change()
     yr_spy = eq_df["spy_equity"].resample("YE").last().pct_change()
-    # First partial year relative to starting capital
     yr_algo.iloc[0] = (eq_df["algo_equity"].resample("YE").last().iloc[0] / INITIAL_CAPITAL_USD) - 1.0
     yr_spy.iloc[0] = (eq_df["spy_equity"].resample("YE").last().iloc[0] / INITIAL_CAPITAL_USD) - 1.0
     for idx in yr_algo.index:
-        print(f"{idx.year}:  Algo = {yr_algo.loc[idx]*100:>6.2f}%  |  SPY = {yr_spy.loc[idx]*100:>6.2f}%")
+        print(f"{idx.year}:  Sector Algo = {yr_algo.loc[idx]*100:>6.2f}%  |  SPY = {yr_spy.loc[idx]*100:>6.2f}%")
 
     print(f"\n[DONE] Saved {CSV_EQUITY} and {CSV_TRADES}.")
 
