@@ -26,5 +26,5 @@ jobs:
         with:
           name: backtest-5y-results
           path: |
-            backtest_equity.csv
-            backtest_trades.csv
+            backtest_sector_equity.csv
+            backtest_sector_trades.csv
